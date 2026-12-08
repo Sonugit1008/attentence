@@ -1,267 +1,591 @@
+
 import streamlit as st
 import cv2
 import os
-import numpy as np
-from sklearn.linear_model import LogisticRegression
+import re
 import pickle
-from streamlit_option_menu import option_menu
+import threading
+import numpy as np
 import pandas as pd
-from datetime import datetime
 
-st.set_page_config(layout="wide")
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from sklearn.linear_model import LogisticRegression
+from streamlit_option_menu import option_menu
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
+
+# ---------------- CONFIG ----------------
+
+st.set_page_config(
+    page_title="Attendance System",
+    page_icon="📋",
+    layout="wide"
+)
+
+MODEL_PATH = "model.pkl"
+IMAGE_DIR = "images"
+ATTENDANCE_FILE = "attendance.xlsx"
+MAX_IMAGES = 500
+
+CASCADE_PATH = (
+    cv2.data.haarcascades
+    + "haarcascade_frontalface_default.xml"
+)
+
+CASCADE = cv2.CascadeClassifier(CASCADE_PATH)
+
+if CASCADE.empty():
+    st.error("Face detection model load nahi hua!")
+    st.stop()
 
 # ---------------- CSS ----------------
+
 st.markdown("""
 <style>
 section[data-testid="stSidebar"] {
+    background-color: #f0f2f6;
+}
+.main-title {
+    background-color: #2c3e50;
+    padding: 15px;
+    border-radius: 10px;
+    text-align: center;
+    color: white;
 }
 </style>
 """, unsafe_allow_html=True)
 
-# ---------------- PATHS ----------------
-MODEL_PATH = "model.pkl"
-CASCADE = cv2.CascadeClassifier('haarcascade_frontalface_default.xml')
 
 # ---------------- SESSION ----------------
+
 if "login" not in st.session_state:
     st.session_state.login = False
 
-if "camera_on" not in st.session_state:
-    st.session_state.camera_on = False
 
-if "capture_on" not in st.session_state:
-    st.session_state.capture_on = False
+# ---------------- FACE PROCESSOR ----------------
 
-if "last_pred" not in st.session_state:
-    st.session_state.last_pred = None
+class FaceProcessor(VideoProcessorBase):
+
+    def __init__(self, mode="capture", name=None, model=None):
+
+        self.mode = mode
+        self.name = name
+        self.model = model
+
+        self.count = 0
+        self.last_pred = None
+        self.error = None
+
+        self.lock = threading.Lock()
+
+        self.cascade = cv2.CascadeClassifier(CASCADE_PATH)
+
+        if self.mode == "capture" and self.name:
+            os.makedirs(
+                os.path.join(IMAGE_DIR, self.name),
+                exist_ok=True
+            )
+
+    def recv(self, frame):
+
+        img = frame.to_ndarray(format="bgr24")
+
+        gray = cv2.cvtColor(
+            img,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        faces = self.cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.3,
+            minNeighbors=5,
+            minSize=(30, 30)
+        )
+
+        for x, y, w, h in faces:
+
+            face = gray[y:y+h, x:x+w]
+
+            if self.mode == "capture":
+
+                if self.count < MAX_IMAGES:
+
+                    resized = cv2.resize(face, (100, 100))
+
+                    filename = os.path.join(
+                        IMAGE_DIR,
+                        self.name,
+                        f"{self.count}.jpg"
+                    )
+
+                    with self.lock:
+
+                        if self.count < MAX_IMAGES:
+
+                            saved = cv2.imwrite(
+                                filename,
+                                resized
+                            )
+
+                            if saved:
+                                self.count += 1
+                            else:
+                                self.error = "Image save nahi hui"
+
+                label = f"Captured: {self.count}/{MAX_IMAGES}"
+
+                color = (0, 255, 0)
+
+            elif self.mode == "predict" and self.model is not None:
+
+                resized = cv2.resize(face, (100, 100))
+
+                processed = resized.flatten().astype(np.float64)
+
+                prediction = self.model.predict(
+                    [processed]
+                )[0]
+
+                with self.lock:
+                    self.last_pred = prediction
+
+                label = str(prediction)
+                color = (0, 255, 0)
+
+            else:
+                label = "Face Detected"
+                color = (255, 0, 0)
+
+            cv2.rectangle(
+                img,
+                (x, y),
+                (x+w, y+h),
+                color,
+                2
+            )
+
+            cv2.putText(
+                img,
+                label,
+                (x, max(y-10, 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                color,
+                2
+            )
+
+        return type(frame).from_ndarray(
+            img,
+            format="bgr24"
+        )
 
 
 # ---------------- LOGIN ----------------
+
 def login():
-    st.title("🔐 Login")
+
+    st.title("🔐 Admin Login")
 
     with st.form("login_form"):
+
         user = st.text_input("Username")
-        pwd = st.text_input("Password", type="password")
+
+        pwd = st.text_input(
+            "Password",
+            type="password"
+        )
+
         submit = st.form_submit_button("Login")
 
     if submit:
+
         if user == "admin" and pwd == "admin":
+
             st.session_state.login = True
             st.rerun()
+
         else:
-            st.error("Invalid credentials")
+            st.error("Invalid username or password")
 
 
 # ---------------- ATTENDANCE ----------------
+
 def mark_attendance(name):
-    file = "attendance.xlsx"
-    now = datetime.now()
+
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
     date = now.strftime("%Y-%m-%d")
     time = now.strftime("%H:%M:%S")
 
-    if os.path.exists(file):
-        df = pd.read_excel(file)
+    if os.path.exists(ATTENDANCE_FILE):
+
+        df = pd.read_excel(ATTENDANCE_FILE)
+
     else:
-        df = pd.DataFrame(columns=["Name", "Date", "Time"])
 
-    # Avoid duplicate same day
-    if ((df["Name"] == name) & (df["Date"] == date)).any():
-        st.warning(f"{name} already marked today")
-        return
+        df = pd.DataFrame(
+            columns=["Name", "Date", "Time"]
+        )
 
-    new_row = pd.DataFrame([[name, date, time]], columns=["Name","Date","Time"])
-    df = pd.concat([df, new_row], ignore_index=True)
+    if not df.empty:
 
-    df.to_excel(file, index=False)
+        duplicate = (
+            (df["Name"].astype(str) == name)
+            &
+            (pd.to_datetime(
+                df["Date"],
+                errors="coerce"
+            ).dt.strftime("%Y-%m-%d") == date)
+        ).any()
+
+        if duplicate:
+            st.warning(f"{name} ki attendance aaj already marked hai.")
+            return False
+
+    new_row = pd.DataFrame(
+        [[name, date, time]],
+        columns=["Name", "Date", "Time"]
+    )
+
+    df = pd.concat(
+        [df, new_row],
+        ignore_index=True
+    )
+
+    df.to_excel(
+        ATTENDANCE_FILE,
+        index=False
+    )
+
+    st.success(f"✅ Attendance marked for {name}")
+
+    return True
 
 
-# ---------------- TRAIN ----------------
+# ---------------- TRAIN MODEL ----------------
+
 def train_model():
-    X, Y = [], []
 
-    if not os.path.exists("images"):
-        st.error("No dataset found")
+    X = []
+    Y = []
+
+    if not os.path.exists(IMAGE_DIR):
+
+        st.error("Dataset folder nahi mila!")
         return
 
-    for person in os.listdir("images"):
-        for img in os.listdir(f"images/{person}"):
-            path = f"images/{person}/{img}"
-            image = cv2.imread(path)
+    for person in os.listdir(IMAGE_DIR):
 
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            gray = gray / 255
-            gray = cv2.resize(gray, (100,100)).flatten()
+        person_path = os.path.join(
+            IMAGE_DIR,
+            person
+        )
 
-            X.append(gray)
+        if not os.path.isdir(person_path):
+            continue
+
+        for img_name in os.listdir(person_path):
+
+            path = os.path.join(
+                person_path,
+                img_name
+            )
+
+            image = cv2.imread(
+                path,
+                cv2.IMREAD_GRAYSCALE
+            )
+
+            if image is None:
+                continue
+
+            image = cv2.resize(
+                image,
+                (100, 100)
+            )
+
+            image = image.flatten().astype(
+                np.float64
+            )
+
+            X.append(image)
             Y.append(person)
 
-    model = LogisticRegression(max_iter=1000)
-    model.fit(X, Y)
+    if len(X) == 0:
 
-    pickle.dump(model, open(MODEL_PATH, "wb"))
-    st.success("✅ Model trained successfully!")
+        st.error("Training ke liye valid images nahi mili!")
+        return
 
+    if len(set(Y)) < 2:
+
+        st.error(
+            "Training ke liye kam se kam 2 students ki images chahiye!"
+        )
+        return
+
+    try:
+
+        with st.spinner("Model training ho raha hai..."):
+
+            model = LogisticRegression(
+                max_iter=1000
+            )
+
+            model.fit(X, Y)
+
+            with open(MODEL_PATH, "wb") as f:
+                pickle.dump(model, f)
+
+        st.success("✅ Model trained successfully!")
+
+        st.write("Total Images:", len(X))
+        st.write("Total Students:", len(set(Y)))
+
+    except Exception as e:
+
+        st.error(f"Training error: {e}")
+
+
+# ---------------- LOAD MODEL ----------------
 
 def load_model():
+
     if os.path.exists(MODEL_PATH):
-        return pickle.load(open(MODEL_PATH, "rb"))
+
+        try:
+
+            with open(MODEL_PATH, "rb") as f:
+                return pickle.load(f)
+
+        except Exception as e:
+
+            st.error(f"Model loading error: {e}")
+
     return None
 
 
-# ---------------- CAPTURE ----------------
-def capture_faces(name):
-    path = f"images/{name}"
-    os.makedirs(path, exist_ok=True)
+# ---------------- MAIN APP ----------------
 
-    cap = cv2.VideoCapture(0)
-    count = 0
-
-    frame_placeholder = st.empty()
-    count_placeholder = st.empty()
-
-    while st.session_state.capture_on and count < 500:
-        ret, frame = cap.read()
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        faces = CASCADE.detectMultiScale(gray, 1.3, 5)
-
-        for x,y,w,h in faces:
-            face = gray[y:y+h, x:x+w]
-            cv2.imwrite(f"{path}/{count}.jpg", face)
-            count += 1
-
-            cv2.rectangle(frame,(x,y),(x+w,y+h),(255,0,0),2)
-
-        count_placeholder.markdown(f"### 📸 Captured: {count} / 500")
-        frame_placeholder.image(frame, channels="BGR")
-
-    cap.release()
-    st.session_state.capture_on = False
-    st.success(f"✅ Done! Total Captured: {count}")
-
-
-# ---------------- WEBCAM ----------------
-def webcam_predict():
-    model = load_model()
-    if model is None:
-        st.warning("Train model first")
-        return
-
-    cap = cv2.VideoCapture(0)
-    frame_placeholder = st.empty()
-
-    while st.session_state.camera_on:
-        ret, frame = cap.read()
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        faces = CASCADE.detectMultiScale(gray,1.3,5)
-
-        for x,y,w,h in faces:
-            face = gray[y:y+h,x:x+w]
-            face = face/255
-            face = cv2.resize(face,(100,100)).flatten()
-
-            pred = model.predict([face])[0]
-
-            # store last detected
-            st.session_state.last_pred = pred
-
-            cv2.rectangle(frame,(x,y),(x+w,y+h),(255,0,0),2)
-            cv2.putText(frame,pred,(x,y),cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-
-        frame_placeholder.image(frame, channels="BGR")
-
-    cap.release()
-
-
-# ---------------- MAIN ----------------
 if not st.session_state.login:
+
     login()
 
 else:
+
     # -------- HEADER --------
+
     st.markdown("""
-        <div style="
-            background-color:#2c3e50;
-            padding:15px;
-            border-radius:10px;
-            text-align:center;
-            margin-bottom:20px;
-        ">
-            <h1 style="color:white;">📋 Attendance System</h1>
-        </div>
+    <div class="main-title">
+        <h1>📋 Face Recognition Attendance System</h1>
+    </div>
     """, unsafe_allow_html=True)
 
+    st.write("")
+
     # -------- SIDEBAR --------
+
     with st.sidebar:
+
+        st.title("📌 Navigation")
+
         selected = option_menu(
             menu_title=None,
-            options=["Capture Face", "Train Model", "Webcam"],
-            icons=["camera", "cpu", "camera-video"],
-            default_index=0,
+            options=[
+                "Capture Face",
+                "Train Model",
+                "Webcam"
+            ],
+            icons=[
+                "camera",
+                "cpu",
+                "camera-video"
+            ],
+            default_index=0
         )
 
-        st.markdown("<br>", unsafe_allow_html=True)
+        st.divider()
 
-        # 📥 Download attendance
-        if os.path.exists("attendance.xlsx"):
-            with open("attendance.xlsx", "rb") as file:
+        if os.path.exists(ATTENDANCE_FILE):
+
+            with open(ATTENDANCE_FILE, "rb") as f:
+
                 st.download_button(
                     label="📥 Download Attendance",
-                    data=file,
+                    data=f.read(),
                     file_name="attendance.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
 
-        st.markdown("<br><br>", unsafe_allow_html=True)
+        st.write("")
 
         if st.button("🚪 Logout"):
+
             st.session_state.login = False
             st.rerun()
 
-    # -------- PAGES --------
+    # ====================================
+    # CAPTURE FACE
+    # ====================================
+
     if selected == "Capture Face":
-        st.header("📸 Capture Faces")
 
-        name = st.text_input("Enter Name")
+        st.header("📸 Capture Student Faces")
 
-        col1, col2 = st.columns(2)
+        st.info(
+            "Student ka naam enter karein aur browser webcam start karein."
+        )
 
-        if col1.button("Start Capture"):
-            if name == "":
-                st.warning("Enter name")
-            else:
-                st.session_state.capture_on = True
-                capture_faces(name)
+        name = st.text_input(
+            "Enter Student Name"
+        )
 
-        if col2.button("Stop Capture"):
-            st.session_state.capture_on = False
+        safe_name = re.sub(
+            r"[^a-zA-Z0-9_-]",
+            "_",
+            name.strip()
+        )
+
+        if name.strip() and safe_name:
+
+            st.write(f"Student: **{safe_name}**")
+
+            ctx = webrtc_streamer(
+                key="capture-webcam",
+                video_processor_factory=lambda: FaceProcessor(
+                    mode="capture",
+                    name=safe_name
+                ),
+                media_stream_constraints={
+                    "video": True,
+                    "audio": False
+                },
+                async_processing=True
+            )
+
+            if ctx.video_processor:
+
+                processor = ctx.video_processor
+
+                st.metric(
+                    "Captured Images",
+                    f"{processor.count} / {MAX_IMAGES}"
+                )
+
+                if processor.error:
+                    st.error(processor.error)
+
+                if processor.count >= MAX_IMAGES:
+                    st.success("✅ 500 images captured!")
+
+        else:
+
+            st.warning("Please enter a valid student name.")
+
+    # ====================================
+    # TRAIN MODEL
+    # ====================================
 
     elif selected == "Train Model":
-        st.header("🧠 Train Model")
 
-        if st.button("Train Model"):
+        st.header("🧠 Train Face Recognition Model")
+
+        st.write(
+            "Model training ke liye kam se kam 2 students ka dataset capture karein."
+        )
+
+        if st.button(
+            "🚀 Train Model",
+            use_container_width=True
+        ):
+
             train_model()
 
+    # ====================================
+    # WEBCAM RECOGNITION
+    # ====================================
+
     elif selected == "Webcam":
-        st.header("🎥 Live Webcam")
 
-        col1, col2 = st.columns(2)
+        st.header("🎥 Live Face Recognition")
 
-        if col1.button("Start Camera"):
-            st.session_state.camera_on = True
-            webcam_predict()
+        model = load_model()
 
-        if col2.button("Stop Camera"):
-            st.session_state.camera_on = False
+        if model is None:
 
-        st.markdown("---")
+            st.warning(
+                "Pehle Train Model section mein model train karein."
+            )
 
-        # ✅ Manual attendance button
-        if st.button("✅ Mark Attendance"):
-            if st.session_state.last_pred:
-                mark_attendance(st.session_state.last_pred)
-                st.success(f"Attendance marked for {st.session_state.last_pred}")
-            else:
-                st.warning("No face detected yet")
+        else:
+
+            st.info(
+                "Start button dabayein aur browser ko camera permission dein."
+            )
+
+            ctx = webrtc_streamer(
+                key="recognition-webcam",
+                video_processor_factory=lambda: FaceProcessor(
+                    mode="predict",
+                    model=model
+                ),
+                media_stream_constraints={
+                    "video": True,
+                    "audio": False
+                },
+                async_processing=True
+            )
+
+            st.divider()
+
+            st.subheader("👤 Detected Student")
+
+            if st.button("🔄 Check Detected Face"):
+
+                if ctx.video_processor:
+
+                    with ctx.video_processor.lock:
+
+                        detected = ctx.video_processor.last_pred
+
+                    if detected:
+
+                        st.success(
+                            f"Face Recognized: {detected}"
+                        )
+
+                        st.session_state.last_pred = detected
+
+                    else:
+
+                        st.warning(
+                            "Abhi tak koi face recognize nahi hua."
+                        )
+
+                else:
+
+                    st.warning("Pehle webcam start karein.")
+
+            if st.button(
+                "✅ Mark Attendance",
+                use_container_width=True
+            ):
+
+                detected = st.session_state.get(
+                    "last_pred"
+                )
+
+                if detected:
+
+                    mark_attendance(detected)
+
+                else:
+
+                    st.warning(
+                        "Pehle face detect aur recognize karein."
+                    )
+
+            if st.button("Clear Detected Student"):
+
+                st.session_state.last_pred = None
+                st.rerun()
+
