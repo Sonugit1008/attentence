@@ -6,3 +6,4 @@ scikit-learn
 streamlit-option-menu
 pandas
 openpyxl
+streamlit-webrtc
